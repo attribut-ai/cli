@@ -29,17 +29,22 @@ function withConfig(fn) {
 const COLLECTOR = '/abs/collector.cjs';
 const SPECS = install.buildCodexHookSpecs({ collector: COLLECTOR, ingestBase: null });
 
-test('buildCodexHookSpecs: catch-all PostToolUse + Stop, --provider openai, no token', () => {
+test('buildCodexHookSpecs: catch-all PostToolUse + Stop, absolute node path, --provider openai, no token', () => {
   const post = SPECS['hooks.PostToolUse'][0];
   assert.strictEqual(post.keys.matcher, '.*');
   const postCmd = post.nested.entries[0].command;
   assert.match(postCmd, /--provider openai posttooluse/);
   assert.match(postCmd, /collector\.cjs/);
+  assert.ok(postCmd.startsWith(`'${process.execPath}' `), `expected absolute node path, got: ${postCmd}`);
   assert.ok(!/token/i.test(postCmd), 'token must never be embedded');
+  assert.ok(install.isOurCodexEntry(COLLECTOR)(postCmd));
 
   const stop = SPECS['hooks.Stop'][0];
   assert.deepStrictEqual(stop.keys || {}, {});
-  assert.match(stop.nested.entries[0].command, /--provider openai stop/);
+  const stopCmd = stop.nested.entries[0].command;
+  assert.match(stopCmd, /--provider openai stop/);
+  assert.ok(stopCmd.startsWith(`'${process.execPath}' `), `expected absolute node path, got: ${stopCmd}`);
+  assert.ok(install.isOurCodexEntry(COLLECTOR)(stopCmd));
 });
 
 test('applyCodexHooks writes valid TOML; idempotent re-run does not duplicate', () => {

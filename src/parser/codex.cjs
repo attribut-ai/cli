@@ -194,12 +194,21 @@ function threadSpawnOf(meta) {
   return spawn && typeof spawn === 'object' ? spawn : null;
 }
 
+// True when session_meta marks ANY Codex subagent rollout (thread_spawn,
+// thread_source==='subagent', or non-spawn subagents such as guardian/review/
+// compact/memory_consolidation stored under source.subagent).
+function isSubagentMeta(meta) {
+  if (!meta || typeof meta !== 'object') return false;
+  if (meta.thread_source === 'subagent') return true;
+  if (threadSpawnOf(meta) !== null) return true;
+  const src = meta.source;
+  return Boolean(src && typeof src === 'object' && src.subagent != null);
+}
+
 // True when a rollout is a Codex subagent's own transcript (so the collector
 // suppresses its standalone post and nests it into the parent instead).
 function isCodexSubagentRollout(rolloutPath) {
-  const meta = readSessionMeta(rolloutPath);
-  if (!meta) return false;
-  return meta.thread_source === 'subagent' || threadSpawnOf(meta) !== null;
+  return isSubagentMeta(readSessionMeta(rolloutPath));
 }
 
 // Parse a Codex rollout .jsonl into the contract `codexPayload`. `extra` may
@@ -228,7 +237,8 @@ function parseCodexRollout(rolloutPath, extra = {}) {
   const bracketBranches = new Set();
   const struct = newStructAccumulator();
   const toolUseCounts = new Map(); // tool name -> count (names only)
-  let numTurns = 0; // count of agent_message events (assistant turns)
+  let eventAgentMsgs = 0; // older CLI rollouts: event_msg/agent_message
+  let responseAgentMsgs = 0; // newer Codex Desktop rollouts: response_item/agent_message
 
   for (const line of lines) {
     let o;
@@ -276,9 +286,14 @@ function parseCodexRollout(rolloutPath, extra = {}) {
 
     const pType = p.type;
 
-    // Assistant turns.
+    // Assistant turns (older CLI emits event_msg/agent_message; newer Codex
+    // Desktop emits response_item/agent_message — never double-count).
     if (type === 'event_msg' && pType === 'agent_message') {
-      numTurns += 1;
+      eventAgentMsgs += 1;
+      continue;
+    }
+    if (type === 'response_item' && pType === 'agent_message') {
+      responseAgentMsgs += 1;
       continue;
     }
 
@@ -366,6 +381,7 @@ function parseCodexRollout(rolloutPath, extra = {}) {
     added_char_sumsq: (_struct && _struct.added_char_sumsq) || 0,
   }));
 
+  const numTurns = eventAgentMsgs || responseAgentMsgs;
   const model = models.size ? [...models][0] : null;
 
   const payload = {
@@ -406,11 +422,35 @@ function sessionsRoot() {
   return process.env.CODEX_SESSIONS_DIR || path.join(os.homedir(), '.codex', 'sessions');
 }
 
-// Walk the sessions tree, returning [{ path, meta, spawn }] for EVERY subagent
+// Root of the Codex archived sessions tree (override for tests).
+function archivedSessionsRoot() {
+  return (
+    process.env.CODEX_ARCHIVED_SESSIONS_DIR ||
+    path.join(os.homedir(), '.codex', 'archived_sessions')
+  );
+}
+
+// Roots to scan for Codex rollouts.
+function sessionRoots(explicitRoot) {
+  // When a caller or test explicitly overrides the sessions dir (explicit arg
+  // or CODEX_SESSIONS_DIR), stay scoped to it unless CODEX_ARCHIVED_SESSIONS_DIR
+  // is also set — keeps unit tests isolated from ~/.codex/archived_sessions.
+  if (explicitRoot || process.env.CODEX_SESSIONS_DIR) {
+    const roots = [explicitRoot || process.env.CODEX_SESSIONS_DIR];
+    if (process.env.CODEX_ARCHIVED_SESSIONS_DIR) {
+      roots.push(process.env.CODEX_ARCHIVED_SESSIONS_DIR);
+    }
+    return roots;
+  }
+  return [sessionsRoot(), archivedSessionsRoot()];
+}
+
+// Walk the sessions trees, returning [{ path, meta, spawn }] for EVERY subagent
 // rollout (those carrying a thread_spawn). Reads only each file's session_meta
 // (first line) — cheap. Never throws.
 function listSubagentRollouts(root) {
   const out = [];
+  const seenPaths = new Set();
   const walk = (dir) => {
     let entries;
     try {
@@ -422,24 +462,29 @@ function listSubagentRollouts(root) {
       const full = path.join(dir, e.name);
       if (e.isDirectory()) walk(full);
       else if (e.isFile() && e.name.endsWith('.jsonl')) {
+        const abs = path.resolve(full);
+        if (seenPaths.has(abs)) continue;
+        seenPaths.add(abs);
         const meta = readSessionMeta(full);
         const spawn = meta ? threadSpawnOf(meta) : null;
         if (spawn && spawn.parent_thread_id) out.push({ path: full, meta, spawn });
       }
     }
   };
-  walk(root);
+  for (const r of sessionRoots(root)) walk(r);
   return out;
 }
 
-// Walk the sessions tree, returning [{ path, sessionId, mtimeMs }] for EVERY
+// Walk the sessions trees, returning [{ path, sessionId, mtimeMs }] for EVERY
 // TOP-LEVEL session rollout (subagent children excluded — they are folded into
 // their parent). Reads each file's session_meta (first line) to classify + label
 // it; the sessionId is best-effort (session_meta payload.id) and may be null (the
 // parser re-derives it from content at parse time). Newest-first by mtime. Never
 // throws — used by `attribut backfill` to enumerate history.
-function listSessionRollouts(root = sessionsRoot()) {
-  const out = [];
+function listSessionRollouts(root = undefined) {
+  const byPath = new Set();
+  const bySessionId = new Map();
+  const anon = [];
   const walk = (dir) => {
     let entries;
     try {
@@ -452,20 +497,31 @@ function listSessionRollouts(root = sessionsRoot()) {
       if (e.isDirectory()) {
         walk(full);
       } else if (e.isFile() && e.name.endsWith('.jsonl')) {
+        const abs = path.resolve(full);
+        if (byPath.has(abs)) continue;
+        byPath.add(abs);
         const meta = readSessionMeta(full);
-        // Skip subagent children (thread_source/thread_spawn) — the parent folds them.
-        if (meta && (meta.thread_source === 'subagent' || threadSpawnOf(meta) !== null)) continue;
+        // Skip all subagent children (thread_source/thread_spawn/source.subagent).
+        if (isSubagentMeta(meta)) continue;
         let mtimeMs = 0;
         try {
           mtimeMs = fs.statSync(full).mtimeMs;
         } catch {
           continue; // vanished between readdir and stat — skip
         }
-        out.push({ path: full, sessionId: (meta && meta.id) || null, mtimeMs });
+        const sessionId = (meta && meta.id) || null;
+        const rec = { path: full, sessionId, mtimeMs };
+        if (sessionId) {
+          const prev = bySessionId.get(sessionId);
+          if (!prev || rec.mtimeMs > prev.mtimeMs) bySessionId.set(sessionId, rec);
+        } else {
+          anon.push(rec);
+        }
       }
     }
   };
-  walk(root);
+  for (const r of sessionRoots(root)) walk(r);
+  const out = [...bySessionId.values(), ...anon];
   out.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return out;
 }
@@ -480,7 +536,7 @@ function listSessionRollouts(root = sessionsRoot()) {
 function buildCodexSubagents(parentSessionId, selfPath) {
   try {
     if (!parentSessionId) return [];
-    const all = listSubagentRollouts(sessionsRoot());
+    const all = listSubagentRollouts();
     if (all.length === 0) return [];
 
     // Index children by parent id, then BFS from the root to gather descendants.
@@ -559,9 +615,10 @@ function resolveRolloutPath({ transcriptPath, sessionId } = {}) {
       'Cannot resolve a Codex rollout: no transcript_path and no session_id to glob by.'
     );
   }
-  const root = sessionsRoot();
-  if (!fs.existsSync(root)) {
-    throw new Error(`Codex sessions dir not found: ${root}`);
+  const roots = sessionRoots();
+  const existingRoots = roots.filter((r) => fs.existsSync(r));
+  if (existingRoots.length === 0) {
+    throw new Error(`Codex sessions dir not found: ${roots.join(', ')}`);
   }
   const matches = [];
   const walk = (dir) => {
@@ -579,9 +636,11 @@ function resolveRolloutPath({ transcriptPath, sessionId } = {}) {
       }
     }
   };
-  walk(root);
+  for (const r of existingRoots) walk(r);
   if (matches.length === 0) {
-    throw new Error(`No Codex rollout found for session_id=${sessionId} under ${root}`);
+    throw new Error(
+      `No Codex rollout found for session_id=${sessionId} under ${existingRoots.join(', ')}`
+    );
   }
   // Stat each path ONCE (not inside the comparator, which would stat O(n log n)
   // times), then sort newest-first on the cached mtime.
@@ -610,5 +669,6 @@ module.exports = {
   listSessionRollouts,
   resolveRolloutPath,
   sessionsRoot,
+  archivedSessionsRoot,
   expandHome,
 };

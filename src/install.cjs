@@ -127,15 +127,18 @@ function parseArgs(argv) {
 /**
  * Build the shell command for one hook mode. The optional ingest base is inlined
  * as an env-var prefix (it is NOT a secret); the token is read from its 0600 file
- * by the collector and never appears here. `node` runs the installed collector.
+ * by the collector and never appears here. `nodeBin` defaults to bare `node`
+ * (byte-identical back-compat for Claude installs); GUI hosts whose launchd PATH
+ * omits Homebrew pass an absolute path such as `process.execPath`.
  */
-function buildHookCommand(mode, { collector, ingestBase, provider }) {
+function buildHookCommand(mode, { collector, ingestBase, provider, nodeBin }) {
   const prefix = ingestBase ? `INGEST_BASE=${shquote(ingestBase)} ` : '';
   // Non-default providers carry an explicit --provider flag so the collector
   // selects the right parser + provider/tool tag. The default (anthropic) omits
   // it for byte-identical back-compat with existing Claude installs.
   const provFlag = provider && provider !== DEFAULT_PROVIDER ? `--provider ${provider} ` : '';
-  return `${prefix}node ${shquote(collector)} ${provFlag}${mode}`;
+  const bin = nodeBin && nodeBin !== 'node' ? shquote(nodeBin) : 'node';
+  return `${prefix}${bin} ${shquote(collector)} ${provFlag}${mode}`;
 }
 
 /**
@@ -173,14 +176,14 @@ function buildAgyHookSpec({ collector, ingestBase }) {
  * hook that runs the collector with `--provider openai <mode>` (no token — read
  * from the 0600 file at POST time). Keyed by array name for settings_codex.
  */
-function buildCodexHookSpecs({ collector, ingestBase }) {
+function buildCodexHookSpecs({ collector, ingestBase, nodeBin = process.execPath }) {
   const entry = (mode) => ({
     nested: {
       name: 'hooks',
       entries: [
         {
           type: 'command',
-          command: buildHookCommand(mode, { collector, ingestBase, provider: 'openai' }),
+          command: buildHookCommand(mode, { collector, ingestBase, provider: 'openai', nodeBin }),
         },
       ],
     },
